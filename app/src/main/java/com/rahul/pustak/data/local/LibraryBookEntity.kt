@@ -12,7 +12,8 @@ import androidx.room.PrimaryKey
         Index(value = ["category"]),
         Index(value = ["year"]),
         Index(value = ["format"]),
-        Index(value = ["isFavorite"])
+        Index(value = ["isFavorite"]),
+        Index(value = ["contentSha256"])
     ]
 )
 data class LibraryBookEntity(
@@ -29,6 +30,7 @@ data class LibraryBookEntity(
     val downloadUrl: String?,
     val localPath: String?,
     val fileSizeBytes: Long = 0L,
+    val contentSha256: String? = null,
     val currentPage: Int = 0,
     val totalPages: Int = 0,
     val scrollOffset: Int = 0,

@@ -3,9 +3,9 @@ package com.rahul.pustak.reader
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
-import java.net.URLDecoder
 import java.util.zip.ZipFile
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilder
@@ -139,12 +139,34 @@ object EpubParser {
         if (cleaned.isEmpty()) return null
         if (cleaned.startsWith("/") || cleaned.startsWith("\\")) return null
         if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(cleaned)) return null
-        val decoded = runCatching { URLDecoder.decode(cleaned, "UTF-8") }.getOrNull() ?: return null
+        val decoded = percentDecode(cleaned) ?: return null
         if (decoded.startsWith("/") || decoded.startsWith("\\")) return null
         val candidate = File(baseDir, decoded)
         val rootCanonical = unpackRoot.canonicalPath + File.separator
         val candidateCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return null
         return if (candidateCanonical.startsWith(rootCanonical)) candidate else null
+    }
+
+    fun percentDecode(value: String): String? {
+        if (!value.contains('%')) return value
+        val out = ByteArrayOutputStream(value.length)
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (ch == '%') {
+                if (i + 2 >= value.length) return null
+                val hi = Character.digit(value[i + 1], 16)
+                val lo = Character.digit(value[i + 2], 16)
+                if (hi == -1 || lo == -1) return null
+                out.write((hi shl 4) or lo)
+                i += 3
+            } else {
+                val utf8 = ch.toString().toByteArray(Charsets.UTF_8)
+                out.write(utf8)
+                i++
+            }
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
     }
 
     private fun newSecureDocumentBuilder(): DocumentBuilder {
@@ -233,7 +255,7 @@ object EpubParser {
             if (!file.exists()) continue
 
             val relativePath = file.relativeTo(unpackRoot).path.replace(File.separatorChar, '/')
-            val decodedHref = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
+            val decodedHref = percentDecode(rawHref) ?: rawHref
             val title = tocTitles[relativePath]
                 ?: tocTitles[decodedHref]
                 ?: tocTitles[decodedHref.substringAfterLast('/')]

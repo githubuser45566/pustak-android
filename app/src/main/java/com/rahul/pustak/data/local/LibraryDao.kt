@@ -39,6 +39,9 @@ interface LibraryDao {
     @Query("SELECT * FROM library_books WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): LibraryBookEntity?
 
+    @Query("SELECT * FROM library_books WHERE contentSha256 = :sha256 LIMIT 1")
+    suspend fun findByContentHash(sha256: String): LibraryBookEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(book: LibraryBookEntity)
 

@@ -71,13 +71,13 @@ class TtsAudioHost private constructor(context: Context) {
                     pausedByAudioFocus = false
                     hasAudioFocus = false
                     audioManager.abandonAudioFocusRequest(focusRequest)
-                    if (_state.value.isPlaying) pauseInternal()
+                    if (_state.value.isPlaying) pauseInternal(abandonFocus = false)
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                     if (_state.value.isPlaying) {
                         pausedByAudioFocus = true
-                        pauseInternal()
+                        pauseInternal(abandonFocus = false)
                     }
                 }
                 AudioManager.AUDIOFOCUS_GAIN -> {
@@ -108,7 +108,7 @@ class TtsAudioHost private constructor(context: Context) {
                 runSerialized {
                     if (_state.value.isPlaying) {
                         pausedByAudioFocus = false
-                        pauseInternal()
+                        pauseInternal(abandonFocus = true)
                     }
                 }
             }
@@ -309,17 +309,21 @@ class TtsAudioHost private constructor(context: Context) {
         runSerialized {
             if (_state.value.isPlaying) {
                 pausedByAudioFocus = false
-                pauseInternal()
+                pauseInternal(abandonFocus = true)
             } else if (chunks.isNotEmpty()) {
                 resumeInternal()
             }
         }
     }
 
-    private fun pauseInternal() {
+    private fun pauseInternal(abandonFocus: Boolean) {
         activeGeneration++
         pendingSpeakOnReady = false
         tts?.stop()
+        if (abandonFocus && hasAudioFocus) {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+            hasAudioFocus = false
+        }
         _state.update { it.copy(isPlaying = false) }
         updateMediaSessionState()
         TtsPlaybackService.sync(appContext)
@@ -456,11 +460,12 @@ class TtsAudioHost private constructor(context: Context) {
         pendingSpeakOnReady = false
         val chunk = chunks.getOrNull(activeIndex) ?: return
 
+        val hindiLocale = Locale.Builder().setLanguage("hi").setRegion("IN").build()
         val locale = when (_state.value.voiceMode) {
-            TtsVoiceMode.HINDI -> Locale("hi", "IN")
+            TtsVoiceMode.HINDI -> hindiLocale
             TtsVoiceMode.ENGLISH -> resolveEnglishLocale(engine)
             TtsVoiceMode.AUTO -> if (TtsController.containsDevanagari(chunk)) {
-                Locale("hi", "IN")
+                hindiLocale
             } else {
                 resolveEnglishLocale(engine)
             }
@@ -481,7 +486,7 @@ class TtsAudioHost private constructor(context: Context) {
     }
 
     private fun resolveEnglishLocale(engine: TextToSpeech): Locale {
-        val enIn = Locale("en", "IN")
+        val enIn = Locale.Builder().setLanguage("en").setRegion("IN").build()
         val avail = runCatching { engine.isLanguageAvailable(enIn) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
         return if (avail >= TextToSpeech.LANG_AVAILABLE) enIn else Locale.US
     }

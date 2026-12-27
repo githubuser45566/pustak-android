@@ -14,6 +14,7 @@ import com.rahul.pustak.data.model.BookQueryFilter
 import com.rahul.pustak.data.model.BookSource
 import com.rahul.pustak.data.model.CatalogBook
 import com.rahul.pustak.data.model.PagedCatalogResult
+import com.rahul.pustak.data.model.SortOption
 import com.rahul.pustak.data.remote.ArchiveCatalogClient
 import com.rahul.pustak.data.remote.GutendexCatalogClient
 import com.rahul.pustak.data.remote.OpenLibraryCatalogClient
@@ -28,6 +29,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -78,8 +80,9 @@ class BookRepository(
                 if (filter.format == BookFormat.CBZ) {
                     archiveClient.search(filter)
                 } else {
+                    val hasYearFilter = filter.yearFrom != null || filter.yearTo != null
                     val archiveResult = safeCatalogCall { archiveClient.search(filter, rows = 24) }
-                    val gutendexResult = if (filter.format == null || filter.format == BookFormat.EPUB) {
+                    val gutendexResult = if (!hasYearFilter && (filter.format == null || filter.format == BookFormat.EPUB)) {
                         safeCatalogCall { gutendexClient.search(filter) }
                     } else {
                         null
@@ -90,15 +93,28 @@ class BookRepository(
                         null
                     }
 
-                    val combined = buildList {
+                    val deduplicated = buildList {
                         archiveResult?.books?.let { addAll(it) }
                         gutendexResult?.books?.let { addAll(it) }
                         openLibResult?.books?.let { addAll(it) }
-                    }.distinctBy { it.id }
+                    }.distinctBy { book ->
+                        when (book.source) {
+                            BookSource.ARCHIVE, BookSource.OPEN_LIBRARY -> "ia:${book.sourceId}"
+                            else -> book.id
+                        }
+                    }
 
-                    val total = (archiveResult?.totalFound ?: 0) +
-                        (gutendexResult?.totalFound ?: 0) +
-                        (openLibResult?.totalFound ?: 0)
+                    val combined = when (filter.sort) {
+                        SortOption.TITLE_ASC -> deduplicated.sortedBy { it.title.lowercase() }
+                        SortOption.WRITER_ASC -> deduplicated.sortedBy { it.writer.lowercase() }
+                        SortOption.YEAR_DESC -> deduplicated.sortedByDescending { it.year ?: Int.MIN_VALUE }
+                        SortOption.YEAR_ASC -> deduplicated.sortedBy { it.year ?: Int.MAX_VALUE }
+                        SortOption.DOWNLOADS -> deduplicated
+                    }
+
+                    // Open Library full-text items are Archive-backed, so avoid double-counting them when Archive responded
+                    val total = (archiveResult?.totalFound ?: openLibResult?.totalFound ?: 0) +
+                        (gutendexResult?.totalFound ?: 0)
                     val hasMore = (archiveResult?.hasMore == true) ||
                         (gutendexResult?.hasMore == true) ||
                         (openLibResult?.hasMore == true)
@@ -159,6 +175,7 @@ class BookRepository(
         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause != null) call.cancel()
         }
+        val sha256Digest = MessageDigest.getInstance("SHA-256")
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) {
@@ -185,6 +202,7 @@ class BookRepository(
                             if (downloaded > MAX_BOOK_BYTES) {
                                 throw IllegalStateException("Download exceeds 500 MB size limit")
                             }
+                            sha256Digest.update(buffer, 0, read)
                             output.write(buffer, 0, read)
                             if (totalBytes > 0L) {
                                 onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
@@ -212,6 +230,7 @@ class BookRepository(
             if (tempFile.exists()) tempFile.delete()
         }
 
+        val sha256Hex = sha256Digest.digest().joinToString("") { "%02x".format(it) }
         val entityId = "${book.id}:${option.format.name}"
         val existing = libraryDao.getById(entityId)
         val entity = LibraryBookEntity(
@@ -228,6 +247,7 @@ class BookRepository(
             downloadUrl = option.url,
             localPath = destFile.absolutePath,
             fileSizeBytes = destFile.length(),
+            contentSha256 = sha256Hex,
             currentPage = existing?.currentPage ?: 0,
             totalPages = existing?.totalPages ?: 0,
             scrollOffset = existing?.scrollOffset ?: 0,
@@ -260,6 +280,7 @@ class BookRepository(
         val destFile = File(booksDir, "local_${uid}.${format.extension}")
         val tempFile = File(booksDir, "local_${uid}_${UUID.randomUUID()}.part")
         val maxImportBytes = 500L * 1024 * 1024
+        val sha256Digest = MessageDigest.getInstance("SHA-256")
 
         try {
             resolver.openInputStream(uri)?.use { input ->
@@ -274,45 +295,58 @@ class BookRepository(
                         if (copied > maxImportBytes) {
                             throw IllegalStateException("File exceeds 500 MB import limit")
                         }
+                        sha256Digest.update(buffer, 0, read)
                         output.write(buffer, 0, read)
                     }
                     output.flush()
                 }
             } ?: throw IllegalStateException("Unable to read selected file")
 
-            if (!tempFile.renameTo(destFile)) {
-                tempFile.copyTo(destFile, overwrite = true)
+            val sha256Hex = sha256Digest.digest().joinToString("") { "%02x".format(it) }
+            val existingDuplicate = libraryDao.findByContentHash(sha256Hex)
+            if (existingDuplicate != null && existingDuplicate.localPath?.let { File(it).exists() } == true) {
+                return@withContext existingDuplicate
             }
+
+            if (!tempFile.renameTo(destFile)) {
+                try {
+                    tempFile.copyTo(destFile, overwrite = true)
+                } catch (copyErr: Throwable) {
+                    if (destFile.exists()) destFile.delete()
+                    throw copyErr
+                }
+            }
+
+            val epubMeta = if (format == BookFormat.EPUB) {
+                runCatching { EpubParser.readMetadataOnly(destFile) }.getOrNull()
+            } else {
+                null
+            }
+            val yearMatch = Regex("""\b(19[0-9]{2}|20[0-9]{2})\b""").find(cleanBase)?.groupValues?.get(1)?.toIntOrNull()
+            val entity = LibraryBookEntity(
+                id = "local:$uid",
+                source = BookSource.LOCAL.name,
+                sourceId = uid,
+                title = epubMeta?.title?.takeIf { it.isNotBlank() } ?: cleanBase.replace('_', ' '),
+                writer = epubMeta?.writer?.takeIf { it.isNotBlank() } ?: "Local Import",
+                language = epubMeta?.language?.takeIf { it.isNotBlank() } ?: "Unknown",
+                category = if (format == BookFormat.CBZ) "Comics" else "Personal Library",
+                year = yearMatch,
+                format = format.name,
+                coverUrl = null,
+                downloadUrl = null,
+                localPath = destFile.absolutePath,
+                fileSizeBytes = destFile.length(),
+                contentSha256 = sha256Hex
+            )
+            libraryDao.upsert(entity)
+            entity
         } catch (t: Throwable) {
             if (destFile.exists()) destFile.delete()
             throw t
         } finally {
             if (tempFile.exists()) tempFile.delete()
         }
-
-        val epubMeta = if (format == BookFormat.EPUB) {
-            runCatching { EpubParser.readMetadataOnly(destFile) }.getOrNull()
-        } else {
-            null
-        }
-        val yearMatch = Regex("""\b(19[0-9]{2}|20[0-9]{2})\b""").find(cleanBase)?.groupValues?.get(1)?.toIntOrNull()
-        val entity = LibraryBookEntity(
-            id = "local:$uid",
-            source = BookSource.LOCAL.name,
-            sourceId = uid,
-            title = epubMeta?.title?.takeIf { it.isNotBlank() } ?: cleanBase.replace('_', ' '),
-            writer = epubMeta?.writer?.takeIf { it.isNotBlank() } ?: "Local Import",
-            language = epubMeta?.language?.takeIf { it.isNotBlank() } ?: "Unknown",
-            category = if (format == BookFormat.CBZ) "Comics" else "Personal Library",
-            year = yearMatch,
-            format = format.name,
-            coverUrl = null,
-            downloadUrl = null,
-            localPath = destFile.absolutePath,
-            fileSizeBytes = destFile.length()
-        )
-        libraryDao.upsert(entity)
-        entity
     }
 
     suspend fun deleteFromLibrary(book: LibraryBookEntity) = withContext(Dispatchers.IO) {

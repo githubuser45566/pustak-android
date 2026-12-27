@@ -2,6 +2,7 @@ package com.rahul.pustak
 
 import com.rahul.pustak.data.model.BookFormat
 import com.rahul.pustak.data.model.BookQueryFilter
+import com.rahul.pustak.data.model.SortOption
 import com.rahul.pustak.data.remote.ArchiveCatalogClient
 import com.rahul.pustak.data.remote.GutendexCatalogClient
 import com.rahul.pustak.data.remote.OpenLibraryCatalogClient
@@ -240,5 +241,29 @@ class CatalogParsersTest {
         assertNull(EpubParser.safeResolveInside(root, sub, "javascript:alert(1)"))
         val ok = EpubParser.safeResolveInside(root, sub, "Text/ch1.xhtml#section2")
         assertEquals(File(sub, "Text/ch1.xhtml").canonicalPath, ok?.canonicalPath)
+    }
+
+    @Test
+    fun epubPercentDecodePreservesLiteralPlus() {
+        val root = File("/tmp/pustak_epub_plus_root")
+        val sub = File(root, "OEBPS")
+        assertEquals("part+1 chapter 2.xhtml", EpubParser.percentDecode("part+1%20chapter%202.xhtml"))
+        val resolved = EpubParser.safeResolveInside(root, sub, "Text/part+1%20intro.xhtml")
+        assertEquals(File(sub, "Text/part+1 intro.xhtml").canonicalPath, resolved?.canonicalPath)
+    }
+
+    @Test
+    fun gutendexUrlAvoidsAuthorDatesAndIdSortsForPublicationYearFilters() {
+        val url = GutendexCatalogClient.buildSearchUrl(
+            BookQueryFilter(
+                language = "Hindi",
+                yearFrom = 1920,
+                yearTo = 1950,
+                sort = SortOption.YEAR_DESC
+            )
+        )
+        assertFalse(url.contains("author_year_start"))
+        assertFalse(url.contains("author_year_end"))
+        assertTrue(url.contains("sort=popular"))
     }
 }

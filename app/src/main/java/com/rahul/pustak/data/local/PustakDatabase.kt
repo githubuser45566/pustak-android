@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [LibraryBookEntity::class, OcrPageCacheEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class PustakDatabase : RoomDatabase() {
@@ -68,13 +68,20 @@ abstract class PustakDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE library_books ADD COLUMN contentSha256 TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_library_books_contentSha256 ON library_books(contentSha256)")
+            }
+        }
+
         fun getInstance(context: Context): PustakDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     PustakDatabase::class.java,
                     "pustak_library.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

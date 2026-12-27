@@ -24,6 +24,22 @@ class GutendexCatalogClient(
                 return@withContext PagedCatalogResult(emptyList(), 0, false)
             }
 
+            val request = Request.Builder()
+                .url(buildSearchUrl(filter))
+                .header("User-Agent", "PustakAndroidReader/1.0")
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("Gutendex error: HTTP ${response.code}")
+                }
+                val body = response.body?.string().orEmpty()
+                parseResponse(body)
+            }
+        }
+
+    companion object {
+        fun buildSearchUrl(filter: BookQueryFilter): String {
             val urlBuilder = "https://gutendex.com/books".toHttpUrl().newBuilder()
                 .addQueryParameter("mime_type", "application/epub+zip")
                 .addQueryParameter("page", filter.page.coerceAtLeast(1).toString())
@@ -44,32 +60,10 @@ class GutendexCatalogClient(
                 urlBuilder.addQueryParameter("topic", category)
             }
 
-            filter.yearFrom?.let { urlBuilder.addQueryParameter("author_year_start", it.toString()) }
-            filter.yearTo?.let { urlBuilder.addQueryParameter("author_year_end", it.toString()) }
-
-            val sortParam = when (filter.sort) {
-                SortOption.DOWNLOADS -> "popular"
-                SortOption.YEAR_ASC -> "ascending"
-                SortOption.YEAR_DESC -> "descending"
-                else -> "popular"
-            }
-            urlBuilder.addQueryParameter("sort", sortParam)
-
-            val request = Request.Builder()
-                .url(urlBuilder.build())
-                .header("User-Agent", "PustakAndroidReader/1.0")
-                .build()
-
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("Gutendex error: HTTP ${response.code}")
-                }
-                val body = response.body?.string().orEmpty()
-                parseResponse(body)
-            }
+            // Gutendex only supports popularity or Project Gutenberg ID ordering (not publication year/title/author).
+            urlBuilder.addQueryParameter("sort", "popular")
+            return urlBuilder.build().toString()
         }
-
-    companion object {
         private val LANG_TO_ISO2 = mapOf(
             "hindi" to "hi",
             "english" to "en",

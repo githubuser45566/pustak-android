@@ -62,7 +62,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebViewAssetLoader
 import com.rahul.pustak.data.local.LibraryBookEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,6 +108,8 @@ fun EpubReaderScreen(
     var loading by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var autoAdvanceChapter by remember { mutableStateOf(false) }
+    var ttsExtractJob by remember { mutableStateOf<Job?>(null) }
+    var ttsExtractSeq by remember { mutableIntStateOf(0) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -132,6 +136,8 @@ fun EpubReaderScreen(
 
     DisposableEffect(ttsController) {
         onDispose {
+            ttsExtractSeq++
+            ttsExtractJob?.cancel()
             if (chapters.isNotEmpty()) {
                 val safeIdx = currentChapter.coerceIn(0, chapters.lastIndex)
                 val y = webViewRef?.scrollY ?: lastObservedScrollY
@@ -153,13 +159,32 @@ fun EpubReaderScreen(
         }
     }
 
-    suspend fun speakCurrentChapter() {
-        val ch = chapters.getOrNull(currentChapter.coerceIn(0, (chapters.size - 1).coerceAtLeast(0)))
-            ?: return
-        val text = withContext(Dispatchers.IO) {
-            EpubParser.extractPlainText(ch.file)
+    fun launchSpeakCurrentChapter() {
+        val targetIdx = currentChapter.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+        val ch = chapters.getOrNull(targetIdx) ?: return
+        val seq = ++ttsExtractSeq
+        ttsExtractJob?.cancel()
+        ttsController.setStatusNote("Loading chapter...")
+
+        ttsExtractJob = scope.launch {
+            val text = try {
+                withContext(Dispatchers.IO) {
+                    EpubParser.extractPlainText(ch.file)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                ""
+            }
+            if (seq != ttsExtractSeq || currentChapter != targetIdx) return@launch
+            ttsController.startReading(text, statusPrefix = ch.title, subtitle = ch.title)
         }
-        ttsController.startReading(text, statusPrefix = ch.title, subtitle = ch.title)
+    }
+
+    fun stopTtsAndExtraction() {
+        ttsExtractSeq++
+        ttsExtractJob?.cancel()
+        ttsController.stop()
     }
 
     fun requestNotificationAndSpeak() {
@@ -172,7 +197,7 @@ fun EpubReaderScreen(
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        scope.launch { speakCurrentChapter() }
+        launchSpeakCurrentChapter()
     }
 
     LaunchedEffect(epubFile) {
@@ -212,7 +237,7 @@ fun EpubReaderScreen(
             onSaveProgress(safeIdx, chapters.size, pendingRestoreScrollY)
             if (autoAdvanceChapter) {
                 autoAdvanceChapter = false
-                speakCurrentChapter()
+                launchSpeakCurrentChapter()
             }
         }
     }
@@ -260,7 +285,7 @@ fun EpubReaderScreen(
                             val safeIdx = currentChapter.coerceIn(0, chapters.lastIndex)
                             onSaveProgress(safeIdx, chapters.size, webViewRef?.scrollY ?: lastObservedScrollY)
                         }
-                        ttsController.stop()
+                        stopTtsAndExtraction()
                         onBack()
                     }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
@@ -270,7 +295,7 @@ fun EpubReaderScreen(
                     IconButton(
                         onClick = {
                             if (ttsState.isActive) {
-                                ttsController.stop()
+                                stopTtsAndExtraction()
                             } else {
                                 requestNotificationAndSpeak()
                             }
@@ -307,7 +332,7 @@ fun EpubReaderScreen(
                             onNextChunk = ttsController::skipNextChunk,
                             onCycleSpeed = ttsController::cycleSpeed,
                             onCycleVoiceMode = ttsController::cycleVoiceMode,
-                            onStop = ttsController::stop
+                            onStop = ::stopTtsAndExtraction
                         )
                     }
                     BottomAppBar {
@@ -321,7 +346,7 @@ fun EpubReaderScreen(
                             IconButton(
                                 onClick = {
                                     if (currentChapter > 0) {
-                                        if (ttsState.isActive) ttsController.stop()
+                                        stopTtsAndExtraction()
                                         pendingRestoreScrollY = 0
                                         lastObservedScrollY = 0
                                         awaitingInitialScrollRestore = false
@@ -339,7 +364,7 @@ fun EpubReaderScreen(
                             IconButton(
                                 onClick = {
                                     if (currentChapter < chapters.lastIndex) {
-                                        if (ttsState.isActive) ttsController.stop()
+                                        stopTtsAndExtraction()
                                         pendingRestoreScrollY = 0
                                         lastObservedScrollY = 0
                                         awaitingInitialScrollRestore = false
@@ -418,8 +443,13 @@ fun EpubReaderScreen(
                                     override fun shouldInterceptRequest(
                                         view: WebView?,
                                         request: WebResourceRequest
-                                    ): WebResourceResponse? {
+                                    ): WebResourceResponse {
+                                        val urlStr = request.url.toString()
+                                        if (!urlStr.startsWith(EPUB_ASSET_PREFIX)) {
+                                            return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), null)
+                                        }
                                         return assetLoader.shouldInterceptRequest(request.url)
+                                            ?: WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), null)
                                     }
 
                                     override fun shouldOverrideUrlLoading(
@@ -482,7 +512,7 @@ fun EpubReaderScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                if (ttsState.isActive) ttsController.stop()
+                                stopTtsAndExtraction()
                                 pendingRestoreScrollY = 0
                                 lastObservedScrollY = 0
                                 awaitingInitialScrollRestore = false

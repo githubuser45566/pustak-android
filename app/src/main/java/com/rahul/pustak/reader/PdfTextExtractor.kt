@@ -64,9 +64,13 @@ object PdfTextExtractor {
         val fingerprint = session.fileFingerprint
 
         if (!forceRefresh && bookId != null && ocrCacheDao != null) {
-            val cached = runCatching {
+            val cached = try {
                 ocrCacheDao.getPage(bookId, pageIndexZeroBased, mode, fingerprint)
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (cached != null && cached.text.isNotBlank()) {
                 return@withContext ExtractedPageText(
                     text = cached.text,
@@ -120,7 +124,7 @@ object PdfTextExtractor {
         }
 
         if (bookId != null && ocrCacheDao != null && result.text.isNotBlank()) {
-            runCatching {
+            try {
                 ocrCacheDao.upsert(
                     OcrPageCacheEntity(
                         bookId = bookId,
@@ -131,6 +135,9 @@ object PdfTextExtractor {
                         usedOcr = result.usedOcr
                     )
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
 
