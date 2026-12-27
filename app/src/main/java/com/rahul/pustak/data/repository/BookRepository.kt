@@ -3,9 +3,11 @@ package com.rahul.pustak.data.repository
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.room.withTransaction
 import com.rahul.pustak.data.local.LibraryBookEntity
 import com.rahul.pustak.data.local.LibraryDao
 import com.rahul.pustak.data.local.OcrCacheDao
+import com.rahul.pustak.data.local.PustakDatabase
 import com.rahul.pustak.data.model.BookFileOption
 import com.rahul.pustak.data.model.BookFormat
 import com.rahul.pustak.data.model.BookQueryFilter
@@ -18,6 +20,7 @@ import com.rahul.pustak.data.remote.OpenLibraryCatalogClient
 import com.rahul.pustak.reader.EpubParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -29,8 +32,11 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
+private const val MAX_BOOK_BYTES = 500L * 1024 * 1024
+
 class BookRepository(
     private val context: Context,
+    private val database: PustakDatabase,
     private val libraryDao: LibraryDao,
     private val ocrCacheDao: OcrCacheDao
 ) {
@@ -43,6 +49,8 @@ class BookRepository(
     private val archiveClient = ArchiveCatalogClient(httpClient)
     private val gutendexClient = GutendexCatalogClient(httpClient)
     private val openLibraryClient = OpenLibraryCatalogClient(httpClient)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val progressDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     fun observeLibrary(): Flow<List<LibraryBookEntity>> = libraryDao.observeAll()
 
@@ -148,6 +156,9 @@ class BookRepository(
             .build()
 
         val call = httpClient.newCall(request)
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) {
@@ -155,6 +166,9 @@ class BookRepository(
                 }
                 val body = response.body ?: throw IllegalStateException("Empty response body")
                 val totalBytes = body.contentLength().takeIf { it > 0 } ?: option.sizeBytes
+                if (totalBytes > MAX_BOOK_BYTES) {
+                    throw IllegalStateException("File exceeds 500 MB download limit")
+                }
                 if (totalBytes <= 0L) {
                     onProgress(null)
                 }
@@ -167,8 +181,11 @@ class BookRepository(
                             coroutineContext.ensureActive()
                             val read = input.read(buffer)
                             if (read == -1) break
-                            output.write(buffer, 0, read)
                             downloaded += read
+                            if (downloaded > MAX_BOOK_BYTES) {
+                                throw IllegalStateException("Download exceeds 500 MB size limit")
+                            }
+                            output.write(buffer, 0, read)
                             if (totalBytes > 0L) {
                                 onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
                             }
@@ -180,12 +197,18 @@ class BookRepository(
 
             if (destFile.exists()) destFile.delete()
             if (!tempFile.renameTo(destFile)) {
-                tempFile.copyTo(destFile, overwrite = true)
+                try {
+                    tempFile.copyTo(destFile, overwrite = true)
+                } catch (copyErr: Throwable) {
+                    if (destFile.exists()) destFile.delete()
+                    throw copyErr
+                }
             }
         } catch (t: Throwable) {
             call.cancel()
             throw t
         } finally {
+            cancelHandle?.dispose()
             if (tempFile.exists()) tempFile.delete()
         }
 
@@ -293,16 +316,19 @@ class BookRepository(
     }
 
     suspend fun deleteFromLibrary(book: LibraryBookEntity) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            ocrCacheDao.deleteForBook(book.id)
+            libraryDao.deleteById(book.id)
+        }
         book.localPath?.let { path ->
             runCatching { File(path).delete() }
         }
-        ocrCacheDao.deleteForBook(book.id)
-        libraryDao.deleteById(book.id)
     }
 
-    suspend fun updateProgress(id: String, currentPage: Int, totalPages: Int, scrollOffset: Int = 0) {
-        libraryDao.updateProgress(id, currentPage, totalPages, scrollOffset, System.currentTimeMillis())
-    }
+    suspend fun updateProgress(id: String, currentPage: Int, totalPages: Int, scrollOffset: Int = 0) =
+        withContext(progressDispatcher) {
+            libraryDao.updateProgress(id, currentPage, totalPages, scrollOffset, System.currentTimeMillis())
+        }
 
     suspend fun updateRotation(id: String, rotationDegrees: Int, lockRotation: Boolean) {
         libraryDao.updateRotation(id, ((rotationDegrees % 360) + 360) % 360, lockRotation)

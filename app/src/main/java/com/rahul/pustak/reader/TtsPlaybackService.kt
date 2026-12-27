@@ -57,13 +57,16 @@ class TtsPlaybackService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        TtsAudioHost.getInstance(applicationContext).stopFromService()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        val host = TtsAudioHost.getInstance(applicationContext)
+        if (!host.state.value.isPlaying) {
+            host.stopFromService()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
         super.onTaskRemoved(rootIntent)
     }
 

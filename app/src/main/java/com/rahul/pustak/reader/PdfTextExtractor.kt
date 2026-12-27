@@ -8,6 +8,7 @@ import com.rahul.pustak.data.local.OcrCacheDao
 import com.rahul.pustak.data.local.OcrPageCacheEntity
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -26,6 +27,8 @@ data class ExtractedPageText(
 class PdfTextSession(private val pdfFile: File) : Closeable {
     private val lock = Any()
     private var cachedDoc: PDDocument? = null
+    val fileFingerprint: String
+        get() = "${pdfFile.length()}:${pdfFile.lastModified()}"
 
     fun extractEmbeddedPageText(pageIndexZeroBased: Int): String {
         synchronized(lock) {
@@ -57,8 +60,13 @@ object PdfTextExtractor {
         forceRefresh: Boolean = false,
         renderBitmapForOcr: suspend () -> Bitmap?
     ): ExtractedPageText = withContext(Dispatchers.IO) {
+        val mode = if (preferHindi) "HINDI" else "GENERAL"
+        val fingerprint = session.fileFingerprint
+
         if (!forceRefresh && bookId != null && ocrCacheDao != null) {
-            val cached = runCatching { ocrCacheDao.getPage(bookId, pageIndexZeroBased) }.getOrNull()
+            val cached = runCatching {
+                ocrCacheDao.getPage(bookId, pageIndexZeroBased, mode, fingerprint)
+            }.getOrNull()
             if (cached != null && cached.text.isNotBlank()) {
                 return@withContext ExtractedPageText(
                     text = cached.text,
@@ -68,9 +76,13 @@ object PdfTextExtractor {
             }
         }
 
-        val embeddedText = runCatching {
+        val embeddedText = try {
             session.extractEmbeddedPageText(pageIndexZeroBased)
-        }.getOrDefault("")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
 
         val needsOcr = shouldFallbackToOcr(embeddedText, preferHindi)
         val result = if (!needsOcr) {
@@ -87,13 +99,11 @@ object PdfTextExtractor {
                 )
             } else {
                 val ocrText = try {
-                    runCatching { recognizeDevanagariBitmap(bitmap) }
-                        .getOrDefault("")
-                        .trim()
-                } finally {
-                    if (!bitmap.isRecycled) {
-                        bitmap.recycle()
-                    }
+                    recognizeDevanagariBitmap(bitmap).trim()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    ""
                 }
                 if (ocrText.isNotEmpty()) {
                     ExtractedPageText(
@@ -115,6 +125,8 @@ object PdfTextExtractor {
                     OcrPageCacheEntity(
                         bookId = bookId,
                         pageIndex = pageIndexZeroBased,
+                        mode = mode,
+                        fileFingerprint = fingerprint,
                         text = result.text,
                         usedOcr = result.usedOcr
                     )
@@ -158,6 +170,10 @@ object PdfTextExtractor {
                 .addOnFailureListener { err ->
                     closeOnce()
                     if (cont.isActive) cont.resumeWithException(err)
+                }
+                .addOnCompleteListener {
+                    // Recycle only after ML Kit completes so an in-flight task never reads a recycled bitmap
+                    if (!bitmap.isRecycled) bitmap.recycle()
                 }
         }
 }

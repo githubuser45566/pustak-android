@@ -229,4 +229,16 @@ class CatalogParsersTest {
         assertEquals(1, sentences.size)
         assertEquals("डॉ. रामविलास शर्मा ने कहा कि यह महाकाव्य है।", sentences.first())
     }
+
+    @Test
+    fun epubSafeResolveBlocksTraversalAndExternalSchemes() {
+        val root = File("/tmp/pustak_epub_test_root")
+        val sub = File(root, "OEBPS")
+        assertNull(EpubParser.safeResolveInside(root, sub, "../../etc/passwd"))
+        assertNull(EpubParser.safeResolveInside(root, sub, "/etc/passwd"))
+        assertNull(EpubParser.safeResolveInside(root, sub, "https://evil.example.com/a.xhtml"))
+        assertNull(EpubParser.safeResolveInside(root, sub, "javascript:alert(1)"))
+        val ok = EpubParser.safeResolveInside(root, sub, "Text/ch1.xhtml#section2")
+        assertEquals(File(sub, "Text/ch1.xhtml").canonicalPath, ok?.canonicalPath)
+    }
 }

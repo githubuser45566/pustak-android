@@ -2,15 +2,20 @@ package com.rahul.pustak.reader
 
 import org.w3c.dom.Element
 import org.w3c.dom.Node
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
+import java.net.URLDecoder
 import java.util.zip.ZipFile
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilder
 import javax.xml.parsers.DocumentBuilderFactory
 
 data class EpubChapter(
     val index: Int,
     val title: String,
     val href: String,
+    val relativePath: String,
     val file: File
 )
 
@@ -21,6 +26,7 @@ data class EpubMetadata(
 )
 
 data class UnpackedEpub(
+    val unpackDir: File,
     val metadata: EpubMetadata,
     val chapters: List<EpubChapter>
 )
@@ -29,10 +35,14 @@ object EpubParser {
     const val MAX_ZIP_ENTRIES = 5000
     const val MAX_ENTRY_BYTES = 50L * 1024 * 1024
     const val MAX_TOTAL_UNCOMPRESSED_BYTES = 300L * 1024 * 1024
+    private const val MAX_METADATA_XML_BYTES = 2 * 1024 * 1024
 
     fun unpackAndParse(epubFile: File, targetDir: File): UnpackedEpub {
+        val fingerprint = "${epubFile.length()}:${epubFile.lastModified()}"
         val marker = File(targetDir, ".unpacked_ok")
-        if (!marker.exists()) {
+        val alreadyValid = marker.exists() && runCatching { marker.readText().trim() == fingerprint }.getOrDefault(false)
+
+        if (!alreadyValid) {
             targetDir.deleteRecursively()
             targetDir.mkdirs()
             val canonicalTarget = targetDir.canonicalPath + File.separator
@@ -74,36 +84,41 @@ object EpubParser {
                         }
                     }
                 }
-                marker.writeText("1")
+                marker.writeText(fingerprint)
             } catch (t: Throwable) {
                 targetDir.deleteRecursively()
                 throw t
             }
         }
 
-        val opfRelativePath = readOpfPath(File(targetDir, "META-INF/container.xml"))
+        val containerFile = safeResolveInside(targetDir, targetDir, "META-INF/container.xml")
+        val opfRelativePath = containerFile?.takeIf { it.exists() }?.let { readOpfPath(it) }
             ?: findFallbackOpf(targetDir)
             ?: throw IllegalStateException("Invalid EPUB: missing OPF package file")
 
-        val opfFile = File(targetDir, opfRelativePath)
+        val opfFile = safeResolveInside(targetDir, targetDir, opfRelativePath)
+            ?: throw SecurityException("Invalid OPF path: $opfRelativePath")
+        if (!opfFile.exists()) {
+            throw IllegalStateException("Invalid EPUB: OPF file does not exist")
+        }
         val opfDir = opfFile.parentFile ?: targetDir
-        return parseOpf(opfFile, opfDir)
+        return parseOpf(targetDir, opfFile, opfDir)
     }
 
     fun readMetadataOnly(epubFile: File): EpubMetadata {
         return ZipFile(epubFile).use { zip ->
             val containerEntry = zip.getEntry("META-INF/container.xml") ?: return EpubMetadata(null, null, null)
-            val opfPath = zip.getInputStream(containerEntry).use { parseContainerXml(it) }
-                ?: return EpubMetadata(null, null, null)
+            val opfPath = zip.getInputStream(containerEntry).use {
+                parseContainerXml(boundedStream(it))
+            } ?: return EpubMetadata(null, null, null)
+            if (opfPath.contains("..") || opfPath.startsWith("/")) return EpubMetadata(null, null, null)
             val opfEntry = zip.getEntry(opfPath) ?: return EpubMetadata(null, null, null)
-            zip.getInputStream(opfEntry).use { parseOpfMetadataStream(it) }
+            zip.getInputStream(opfEntry).use { parseOpfMetadataStream(boundedStream(it)) }
         }
     }
 
     fun parseContainerXml(input: InputStream): String? {
-        val doc = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-        }.newDocumentBuilder().parse(input)
+        val doc = newSecureDocumentBuilder().parse(input)
         val rootfiles = doc.getElementsByTagNameNS("*", "rootfile")
         for (i in 0 until rootfiles.length) {
             val el = rootfiles.item(i) as? Element ?: continue
@@ -119,9 +134,50 @@ object EpubParser {
         return null
     }
 
+    fun safeResolveInside(unpackRoot: File, baseDir: File, rawHref: String): File? {
+        val cleaned = rawHref.substringBefore('#').substringBefore('?').trim()
+        if (cleaned.isEmpty()) return null
+        if (cleaned.startsWith("/") || cleaned.startsWith("\\")) return null
+        if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(cleaned)) return null
+        val decoded = runCatching { URLDecoder.decode(cleaned, "UTF-8") }.getOrNull() ?: return null
+        if (decoded.startsWith("/") || decoded.startsWith("\\")) return null
+        val candidate = File(baseDir, decoded)
+        val rootCanonical = unpackRoot.canonicalPath + File.separator
+        val candidateCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return null
+        return if (candidateCanonical.startsWith(rootCanonical)) candidate else null
+    }
+
+    private fun newSecureDocumentBuilder(): DocumentBuilder {
+        return DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            isXIncludeAware = false
+            isExpandEntityReferences = false
+            runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        }.newDocumentBuilder()
+    }
+
+    private fun boundedStream(input: InputStream): InputStream {
+        val buf = ByteArray(4096)
+        val out = java.io.ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > MAX_METADATA_XML_BYTES) {
+                throw IllegalStateException("EPUB XML metadata exceeds size limit")
+            }
+            out.write(buf, 0, read)
+        }
+        return ByteArrayInputStream(out.toByteArray())
+    }
+
     private fun readOpfPath(containerFile: File): String? {
         if (!containerFile.exists()) return null
-        return containerFile.inputStream().use { parseContainerXml(it) }
+        return containerFile.inputStream().use { parseContainerXml(boundedStream(it)) }
     }
 
     private fun findFallbackOpf(root: File): String? {
@@ -130,19 +186,15 @@ object EpubParser {
     }
 
     private fun parseOpfMetadataStream(input: InputStream): EpubMetadata {
-        val doc = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-        }.newDocumentBuilder().parse(input)
+        val doc = newSecureDocumentBuilder().parse(input)
         val title = firstTextNS(doc, "title")
         val writer = firstTextNS(doc, "creator")
         val lang = firstTextNS(doc, "language")
         return EpubMetadata(title, writer, lang)
     }
 
-    private fun parseOpf(opfFile: File, opfDir: File): UnpackedEpub {
-        val doc = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-        }.newDocumentBuilder().parse(opfFile)
+    private fun parseOpf(unpackRoot: File, opfFile: File, opfDir: File): UnpackedEpub {
+        val doc = opfFile.inputStream().use { newSecureDocumentBuilder().parse(boundedStream(it)) }
 
         val metadata = EpubMetadata(
             title = firstTextNS(doc, "title"),
@@ -167,8 +219,8 @@ object EpubParser {
         }
 
         val tocTitles = ncxHref?.let { href ->
-            val ncxFile = File(opfDir, java.net.URLDecoder.decode(href, "UTF-8"))
-            if (ncxFile.exists()) parseNcxTitles(ncxFile) else emptyMap()
+            val ncxFile = safeResolveInside(unpackRoot, opfDir, href)
+            if (ncxFile != null && ncxFile.exists()) parseNcxTitles(unpackRoot, opfDir, ncxFile) else emptyMap()
         } ?: emptyMap()
 
         val spineNodes = doc.getElementsByTagNameNS("*", "itemref")
@@ -177,11 +229,13 @@ object EpubParser {
             val el = spineNodes.item(i) as? Element ?: continue
             val idref = el.getAttribute("idref")
             val rawHref = manifest[idref] ?: continue
-            val decodedHref = java.net.URLDecoder.decode(rawHref, "UTF-8")
-            val file = File(opfDir, decodedHref)
+            val file = safeResolveInside(unpackRoot, opfDir, rawHref) ?: continue
             if (!file.exists()) continue
 
-            val title = tocTitles[decodedHref]
+            val relativePath = file.relativeTo(unpackRoot).path.replace(File.separatorChar, '/')
+            val decodedHref = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
+            val title = tocTitles[relativePath]
+                ?: tocTitles[decodedHref]
                 ?: tocTitles[decodedHref.substringAfterLast('/')]
                 ?: "Section ${chapters.size + 1}"
 
@@ -190,31 +244,33 @@ object EpubParser {
                     index = chapters.size,
                     title = title,
                     href = decodedHref,
+                    relativePath = relativePath,
                     file = file
                 )
             )
         }
 
-        return UnpackedEpub(metadata = metadata, chapters = chapters)
+        return UnpackedEpub(unpackDir = unpackRoot, metadata = metadata, chapters = chapters)
     }
 
-    private fun parseNcxTitles(ncxFile: File): Map<String, String> {
+    private fun parseNcxTitles(unpackRoot: File, opfDir: File, ncxFile: File): Map<String, String> {
         val titles = mutableMapOf<String, String>()
         runCatching {
-            val doc = DocumentBuilderFactory.newInstance().apply {
-                isNamespaceAware = true
-            }.newDocumentBuilder().parse(ncxFile)
+            val doc = ncxFile.inputStream().use { newSecureDocumentBuilder().parse(boundedStream(it)) }
+            val ncxBase = ncxFile.parentFile ?: opfDir
             val navPoints = doc.getElementsByTagNameNS("*", "navPoint")
             for (i in 0 until navPoints.length) {
                 val nav = navPoints.item(i) as? Element ?: continue
                 val label = nav.getElementsByTagNameNS("*", "text").item(0)?.textContent?.trim()
-                val src = (nav.getElementsByTagNameNS("*", "content").item(0) as? Element)
+                val rawSrc = (nav.getElementsByTagNameNS("*", "content").item(0) as? Element)
                     ?.getAttribute("src")
                     ?.substringBefore('#')
-                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-                if (!label.isNullOrBlank() && !src.isNullOrBlank()) {
-                    titles.putIfAbsent(src, label)
-                    titles.putIfAbsent(src.substringAfterLast('/'), label)
+                    ?: continue
+                val resolved = safeResolveInside(unpackRoot, ncxBase, rawSrc)
+                if (!label.isNullOrBlank() && resolved != null) {
+                    val rel = resolved.relativeTo(unpackRoot).path.replace(File.separatorChar, '/')
+                    titles.putIfAbsent(rel, label)
+                    titles.putIfAbsent(rel.substringAfterLast('/'), label)
                 }
             }
         }

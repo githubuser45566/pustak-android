@@ -1,9 +1,10 @@
 package com.rahul.pustak.reader
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.os.Build
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,17 +60,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.webkit.WebViewAssetLoader
 import com.rahul.pustak.data.local.LibraryBookEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.net.URLConnection
 
 enum class EpubTheme(val label: String, val bgHex: String, val textHex: String) {
     LIGHT("Light", "#FFFFFF", "#1B1B1B"),
     SEPIA("Sepia", "#F6EEDB", "#3B2F21"),
     DARK("Dark", "#121212", "#E4E4E4")
 }
+
+private const val EPUB_ASSET_HOST = "appassets.androidplatform.net"
+private const val EPUB_ASSET_PREFIX = "https://$EPUB_ASSET_HOST/epub/"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,11 +90,13 @@ fun EpubReaderScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val epubFile = remember(book.localPath) { book.localPath?.let { File(it) } }
-    var chapters by remember { mutableStateOf<List<EpubChapter>>(emptyList()) }
+    var unpacked by remember { mutableStateOf<UnpackedEpub?>(null) }
+    val chapters = unpacked?.chapters.orEmpty()
     var currentChapter by remember(book.id) { mutableIntStateOf(book.currentPage.coerceAtLeast(0)) }
     var pendingRestoreScrollY by remember(book.id) { mutableIntStateOf(book.scrollOffset.coerceAtLeast(0)) }
     var lastObservedScrollY by remember(book.id) { mutableIntStateOf(book.scrollOffset.coerceAtLeast(0)) }
     var awaitingInitialScrollRestore by remember(book.id) { mutableStateOf(book.scrollOffset > 0) }
+
     var fontSizePx by remember { mutableIntStateOf(19) }
     var lineHeight by remember { mutableFloatStateOf(1.65f) }
     var theme by remember { mutableStateOf(EpubTheme.SEPIA) }
@@ -111,6 +122,7 @@ fun EpubReaderScreen(
                     autoAdvanceChapter = true
                     pendingRestoreScrollY = 0
                     lastObservedScrollY = 0
+                    awaitingInitialScrollRestore = false
                     currentChapter++
                 }
             }
@@ -126,6 +138,18 @@ fun EpubReaderScreen(
                 onSaveProgress(safeIdx, chapters.size, y)
             }
             ttsController.release()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                removeAllViews()
+                destroy()
+            }
+            webViewRef = null
         }
     }
 
@@ -167,10 +191,11 @@ fun EpubReaderScreen(
             if (parsed.chapters.isEmpty()) {
                 errorMessage = "No readable chapters found in EPUB."
             } else {
-                chapters = parsed.chapters
+                unpacked = parsed
                 if (currentChapter >= parsed.chapters.size) {
                     currentChapter = 0
                     pendingRestoreScrollY = 0
+                    awaitingInitialScrollRestore = false
                 }
                 onSaveProgress(currentChapter, parsed.chapters.size, pendingRestoreScrollY)
             }
@@ -194,49 +219,17 @@ fun EpubReaderScreen(
 
     LaunchedEffect(chapters, currentChapter, lastObservedScrollY) {
         if (chapters.isNotEmpty()) {
-            kotlinx.coroutines.delay(500)
+            delay(500)
             val safeIdx = currentChapter.coerceIn(0, chapters.lastIndex)
             onSaveProgress(safeIdx, chapters.size, lastObservedScrollY)
         }
     }
 
-    fun applyReaderCss(webView: WebView?) {
-        webView ?: return
-        val js = """
-            (function() {
-                var style = document.getElementById('pustak-reader-style');
-                if (!style) {
-                    style = document.createElement('style');
-                    style.id = 'pustak-reader-style';
-                    document.head.appendChild(style);
-                }
-                style.textContent = `
-                    html, body {
-                        background-color: ${theme.bgHex} !important;
-                        color: ${theme.textHex} !important;
-                        font-size: ${fontSizePx}px !important;
-                        line-height: $lineHeight !important;
-                        padding: 12px 14px 48px 14px !important;
-                        margin: 0 !important;
-                        font-family: "Noto Sans Devanagari", "Noto Serif Devanagari", serif !important;
-                        word-wrap: break-word !important;
-                    }
-                    p, div, span, li, blockquote, h1, h2, h3, h4 {
-                        color: ${theme.textHex} !important;
-                        background-color: transparent !important;
-                    }
-                    img, svg {
-                        max-width: 100% !important;
-                        height: auto !important;
-                    }
-                `;
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
-    }
-
     LaunchedEffect(fontSizePx, lineHeight, theme) {
-        applyReaderCss(webViewRef)
+        val wv = webViewRef ?: return@LaunchedEffect
+        pendingRestoreScrollY = wv.scrollY
+        awaitingInitialScrollRestore = pendingRestoreScrollY > 0
+        wv.reload()
     }
 
     Scaffold(
@@ -331,6 +324,7 @@ fun EpubReaderScreen(
                                         if (ttsState.isActive) ttsController.stop()
                                         pendingRestoreScrollY = 0
                                         lastObservedScrollY = 0
+                                        awaitingInitialScrollRestore = false
                                         currentChapter--
                                     }
                                 },
@@ -348,6 +342,7 @@ fun EpubReaderScreen(
                                         if (ttsState.isActive) ttsController.stop()
                                         pendingRestoreScrollY = 0
                                         lastObservedScrollY = 0
+                                        awaitingInitialScrollRestore = false
                                         currentChapter++
                                     }
                                 },
@@ -374,26 +369,75 @@ fun EpubReaderScreen(
                         .align(Alignment.Center)
                         .padding(24.dp)
                 )
-                chapters.isNotEmpty() -> {
+                chapters.isNotEmpty() && unpacked != null -> {
+                    val unpackDir = unpacked!!.unpackDir
                     val activeChapter = chapters[currentChapter.coerceIn(0, chapters.lastIndex)]
                     val chapterUrl = remember(activeChapter) {
-                        activeChapter.file.toURI().toString()
+                        EPUB_ASSET_PREFIX + activeChapter.relativePath.trimStart('/')
                     }
+                    val assetLoader = remember(unpackDir) {
+                        WebViewAssetLoader.Builder()
+                            .setDomain(EPUB_ASSET_HOST)
+                            .addPathHandler("/epub/") { relPath ->
+                                val resolved = EpubParser.safeResolveInside(unpackDir, unpackDir, relPath)
+                                if (resolved == null || !resolved.isFile) {
+                                    return@addPathHandler WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), null)
+                                }
+                                val ext = resolved.extension.lowercase()
+                                if (ext == "html" || ext == "xhtml" || ext == "htm") {
+                                    val rawHtml = resolved.readText(Charsets.UTF_8)
+                                    val styledHtml = injectStyleIntoHtml(
+                                        html = rawHtml,
+                                        theme = theme,
+                                        fontSizePx = fontSizePx,
+                                        lineHeight = lineHeight
+                                    )
+                                    val mime = if (ext == "xhtml") "application/xhtml+xml" else "text/html"
+                                    WebResourceResponse(
+                                        mime,
+                                        "UTF-8",
+                                        ByteArrayInputStream(styledHtml.toByteArray(Charsets.UTF_8))
+                                    )
+                                } else {
+                                    val mime = guessMimeType(ext, resolved.name)
+                                    WebResourceResponse(mime, null, FileInputStream(resolved))
+                                }
+                            }
+                            .build()
+                    }
+
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
-                            @SuppressLint("SetJavaScriptEnabled")
                             WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.allowFileAccess = true
+                                settings.javaScriptEnabled = false
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
                                 settings.defaultTextEncodingName = "UTF-8"
                                 webViewClient = object : WebViewClient() {
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest
+                                    ): WebResourceResponse? {
+                                        return assetLoader.shouldInterceptRequest(request.url)
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest
+                                    ): Boolean {
+                                        val url = request.url.toString()
+                                        // Block external links/intents inside untrusted EPUBs
+                                        return !url.startsWith(EPUB_ASSET_PREFIX)
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
-                                        applyReaderCss(view)
                                         val targetY = pendingRestoreScrollY
-                                        if (targetY > 0 && view != null) {
+                                        if (targetY > 0 && view != null && url == view.url) {
                                             view.postDelayed({
-                                                view.scrollTo(0, targetY)
+                                                if (url == view.url) {
+                                                    view.scrollTo(0, targetY)
+                                                }
                                                 awaitingInitialScrollRestore = false
                                             }, 80)
                                         } else {
@@ -415,8 +459,6 @@ fun EpubReaderScreen(
                             webViewRef = webView
                             if (webView.url != chapterUrl) {
                                 webView.loadUrl(chapterUrl)
-                            } else {
-                                applyReaderCss(webView)
                             }
                         }
                     )
@@ -443,6 +485,7 @@ fun EpubReaderScreen(
                                 if (ttsState.isActive) ttsController.stop()
                                 pendingRestoreScrollY = 0
                                 lastObservedScrollY = 0
+                                awaitingInitialScrollRestore = false
                                 currentChapter = chapter.index
                                 showToc = false
                             }
@@ -499,5 +542,59 @@ fun EpubReaderScreen(
                 Spacer(Modifier.height(20.dp))
             }
         }
+    }
+}
+
+private fun injectStyleIntoHtml(
+    html: String,
+    theme: EpubTheme,
+    fontSizePx: Int,
+    lineHeight: Float
+): String {
+    val cssBlock = """
+        <style id="pustak-reader-style">
+            html, body {
+                background-color: ${theme.bgHex} !important;
+                color: ${theme.textHex} !important;
+                font-size: ${fontSizePx}px !important;
+                line-height: $lineHeight !important;
+                padding: 12px 14px 48px 14px !important;
+                margin: 0 !important;
+                font-family: "Noto Sans Devanagari", "Noto Serif Devanagari", serif !important;
+                word-wrap: break-word !important;
+            }
+            p, div, span, li, blockquote, h1, h2, h3, h4 {
+                color: ${theme.textHex} !important;
+                background-color: transparent !important;
+            }
+            img, svg {
+                max-width: 100% !important;
+                height: auto !important;
+            }
+        </style>
+    """.trimIndent()
+
+    val headClose = Regex("(?i)</head>")
+    return if (headClose.containsMatchIn(html)) {
+        headClose.replaceFirst(html, "$cssBlock\n</head>")
+    } else {
+        "$cssBlock\n$html"
+    }
+}
+
+private fun guessMimeType(ext: String, fileName: String): String {
+    return when (ext) {
+        "css" -> "text/css"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "svg" -> "image/svg+xml"
+        "ttf" -> "font/ttf"
+        "otf" -> "font/otf"
+        "woff" -> "font/woff"
+        "woff2" -> "font/woff2"
+        "ncx" -> "application/x-dtbncx+xml"
+        else -> URLConnection.guessContentTypeFromName(fileName) ?: "application/octet-stream"
     }
 }

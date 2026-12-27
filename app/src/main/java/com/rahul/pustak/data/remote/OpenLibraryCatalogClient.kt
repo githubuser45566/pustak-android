@@ -19,6 +19,9 @@ class OpenLibraryCatalogClient(
 ) {
     suspend fun search(filter: BookQueryFilter, limit: Int = 25): PagedCatalogResult =
         withContext(Dispatchers.IO) {
+            if (filter.format == BookFormat.CBZ) {
+                return@withContext PagedCatalogResult(emptyList(), 0, false)
+            }
             val urlBuilder = "https://openlibrary.org/search.json".toHttpUrl().newBuilder()
                 .addQueryParameter("has_fulltext", "true")
                 .addQueryParameter("public_scan_b", "true")
@@ -151,7 +154,7 @@ class OpenLibraryCatalogClient(
                         year = year,
                         coverUrl = coverUrl,
                         hintedFormats = listOf(BookFormat.EPUB, BookFormat.PDF),
-                        downloads = doc.optLong("edition_count", 0L)
+                        downloads = 0L
                     )
                 )
             }

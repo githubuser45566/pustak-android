@@ -9,8 +9,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [LibraryBookEntity::class, OcrPageCacheEntity::class],
-    version = 3,
-    exportSchema = false
+    version = 4,
+    exportSchema = true
 )
 abstract class PustakDatabase : RoomDatabase() {
     abstract fun libraryDao(): LibraryDao
@@ -48,13 +48,33 @@ abstract class PustakDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS ocr_page_cache")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS ocr_page_cache (
+                        bookId TEXT NOT NULL,
+                        pageIndex INTEGER NOT NULL,
+                        mode TEXT NOT NULL,
+                        fileFingerprint TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        usedOcr INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL,
+                        PRIMARY KEY(bookId, pageIndex, mode)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): PustakDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     PustakDatabase::class.java,
                     "pustak_library.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

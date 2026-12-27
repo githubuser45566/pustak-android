@@ -63,6 +63,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rahul.pustak.PustakApp
 import com.rahul.pustak.data.local.LibraryBookEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -82,6 +83,8 @@ fun PdfReaderScreen(
         (context.applicationContext as PustakApp).database.ocrCacheDao()
     }
     val file = remember(book.localPath) { book.localPath?.let { File(it) } }
+    val rendererLock = remember(file) { Any() }
+
     var pageCount by remember { mutableIntStateOf(0) }
     var currentPage by remember(book.id) { mutableIntStateOf(book.currentPage.coerceAtLeast(0)) }
     var rotationDegrees by remember(book.id) { mutableIntStateOf(book.rotationDegrees) }
@@ -99,6 +102,8 @@ fun PdfReaderScreen(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var autoAdvanceRequested by remember { mutableStateOf(false) }
     var prefetchJob by remember { mutableStateOf<Job?>(null) }
+    var ttsExtractJob by remember { mutableStateOf<Job?>(null) }
+    var ttsExtractSeq by remember { mutableIntStateOf(0) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -122,6 +127,7 @@ fun PdfReaderScreen(
 
     DisposableEffect(ttsController) {
         onDispose {
+            ttsExtractJob?.cancel()
             prefetchJob?.cancel()
             ttsController.release()
         }
@@ -133,8 +139,12 @@ fun PdfReaderScreen(
 
     DisposableEffect(rendererHolder) {
         onDispose {
-            runCatching { rendererHolder?.second?.close() }
-            runCatching { rendererHolder?.first?.close() }
+            ttsExtractJob?.cancel()
+            prefetchJob?.cancel()
+            synchronized(rendererLock) {
+                runCatching { rendererHolder?.second?.close() }
+                runCatching { rendererHolder?.first?.close() }
+            }
         }
     }
 
@@ -176,8 +186,8 @@ fun PdfReaderScreen(
 
     suspend fun renderBitmapForPage(renderer: PdfRenderer, pageIdx: Int): Bitmap? {
         return withContext(Dispatchers.IO) {
-            runCatching {
-                synchronized(renderer) {
+            try {
+                synchronized(rendererLock) {
                     renderer.openPage(pageIdx).use { page ->
                         val targetW = 1400
                         val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
@@ -188,59 +198,78 @@ fun PdfReaderScreen(
                         bmp
                     }
                 }
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         }
     }
 
-    suspend fun speakCurrentPdfPage(forceRefresh: Boolean = false) {
+    fun launchSpeakCurrentPdfPage(forceRefresh: Boolean = false) {
         val session = textSession ?: return
         val renderer = rendererHolder?.second ?: return
         val safePage = currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
         val preferHindi = book.language.equals("Hindi", ignoreCase = true) ||
             ttsState.voiceMode == TtsVoiceMode.HINDI
+        val seq = ++ttsExtractSeq
+        ttsExtractJob?.cancel()
         ttsController.setStatusNote(if (forceRefresh) "Re-running Hindi OCR..." else "Reading / caching Hindi OCR...")
 
-        val extracted = PdfTextExtractor.extractPageText(
-            session = session,
-            pageIndexZeroBased = safePage,
-            preferHindi = preferHindi,
-            bookId = book.id,
-            ocrCacheDao = ocrCacheDao,
-            forceRefresh = forceRefresh
-        ) {
-            renderBitmapForPage(renderer, safePage)
-        }
+        ttsExtractJob = scope.launch {
+            val extracted = PdfTextExtractor.extractPageText(
+                session = session,
+                pageIndexZeroBased = safePage,
+                preferHindi = preferHindi,
+                bookId = book.id,
+                ocrCacheDao = ocrCacheDao,
+                forceRefresh = forceRefresh
+            ) {
+                renderBitmapForPage(renderer, safePage)
+            }
 
-        val note = when {
-            extracted.fromCache && extracted.usedOcr -> "Hindi OCR (cached)"
-            extracted.usedOcr -> "Hindi OCR"
-            extracted.fromCache -> "PDF Text (cached)"
-            else -> "PDF Text"
-        }
-        ttsController.startReading(
-            text = extracted.text,
-            statusPrefix = note,
-            subtitle = "Page ${safePage + 1} / $pageCount"
-        )
+            if (seq != ttsExtractSeq || currentPage != safePage) return@launch
 
-        // Pre-fetch next page OCR/text in background so page turn has zero lag
-        if (safePage + 1 < pageCount) {
-            prefetchJob?.cancel()
-            prefetchJob = scope.launch(Dispatchers.IO) {
-                runCatching {
-                    PdfTextExtractor.extractPageText(
-                        session = session,
-                        pageIndexZeroBased = safePage + 1,
-                        preferHindi = preferHindi,
-                        bookId = book.id,
-                        ocrCacheDao = ocrCacheDao,
-                        forceRefresh = false
-                    ) {
-                        renderBitmapForPage(renderer, safePage + 1)
+            val note = when {
+                extracted.fromCache && extracted.usedOcr -> "Hindi OCR (cached)"
+                extracted.usedOcr -> "Hindi OCR"
+                extracted.fromCache -> "PDF Text (cached)"
+                else -> "PDF Text"
+            }
+            ttsController.startReading(
+                text = extracted.text,
+                statusPrefix = note,
+                subtitle = "Page ${safePage + 1} / $pageCount"
+            )
+
+            if (safePage + 1 < pageCount) {
+                prefetchJob?.cancel()
+                prefetchJob = scope.launch(Dispatchers.IO) {
+                    try {
+                        PdfTextExtractor.extractPageText(
+                            session = session,
+                            pageIndexZeroBased = safePage + 1,
+                            preferHindi = preferHindi,
+                            bookId = book.id,
+                            ocrCacheDao = ocrCacheDao,
+                            forceRefresh = false
+                        ) {
+                            renderBitmapForPage(renderer, safePage + 1)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                     }
                 }
             }
         }
+    }
+
+    fun stopTtsAndExtraction() {
+        ttsExtractSeq++
+        ttsExtractJob?.cancel()
+        prefetchJob?.cancel()
+        ttsController.stop()
     }
 
     fun requestNotificationAndSpeak() {
@@ -253,7 +282,7 @@ fun PdfReaderScreen(
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        scope.launch { speakCurrentPdfPage(forceRefresh = false) }
+        launchSpeakCurrentPdfPage(forceRefresh = false)
     }
 
     LaunchedEffect(rendererHolder, pageCount, currentPage, rotationDegrees) {
@@ -266,8 +295,8 @@ fun PdfReaderScreen(
         val safePage = currentPage.coerceIn(0, pageCount - 1)
 
         val rendered = withContext(Dispatchers.IO) {
-            runCatching {
-                synchronized(renderer) {
+            try {
+                synchronized(rendererLock) {
                     renderer.openPage(safePage).use { page ->
                         val targetWidth = 1600
                         val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
@@ -287,7 +316,11 @@ fun PdfReaderScreen(
                         }
                     }
                 }
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         val retired = previousBitmap
@@ -301,7 +334,7 @@ fun PdfReaderScreen(
 
         if (autoAdvanceRequested) {
             autoAdvanceRequested = false
-            speakCurrentPdfPage(forceRefresh = false)
+            launchSpeakCurrentPdfPage(forceRefresh = false)
         }
     }
 
@@ -361,11 +394,11 @@ fun PdfReaderScreen(
                                         val w = size.width.toFloat()
                                         when {
                                             tap.x < w * 0.25f && currentPage > 0 -> {
-                                                if (ttsState.isActive) ttsController.stop()
+                                                if (ttsState.isActive) stopTtsAndExtraction()
                                                 currentPage--
                                             }
                                             tap.x > w * 0.75f && currentPage < pageCount - 1 -> {
-                                                if (ttsState.isActive) ttsController.stop()
+                                                if (ttsState.isActive) stopTtsAndExtraction()
                                                 currentPage++
                                             }
                                             else -> showControls = !showControls
@@ -414,7 +447,7 @@ fun PdfReaderScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = {
-                        ttsController.stop()
+                        stopTtsAndExtraction()
                         onBack()
                     }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
@@ -438,7 +471,7 @@ fun PdfReaderScreen(
                     IconButton(
                         onClick = {
                             if (ttsState.isActive) {
-                                ttsController.stop()
+                                stopTtsAndExtraction()
                             } else {
                                 requestNotificationAndSpeak()
                             }
@@ -486,10 +519,8 @@ fun PdfReaderScreen(
                         onNextChunk = ttsController::skipNextChunk,
                         onCycleSpeed = ttsController::cycleSpeed,
                         onCycleVoiceMode = ttsController::cycleVoiceMode,
-                        onStop = ttsController::stop,
-                        onReOcrPage = {
-                            scope.launch { speakCurrentPdfPage(forceRefresh = true) }
-                        }
+                        onStop = ::stopTtsAndExtraction,
+                        onReOcrPage = { launchSpeakCurrentPdfPage(forceRefresh = true) }
                     )
                 }
 
@@ -509,7 +540,7 @@ fun PdfReaderScreen(
                             IconButton(
                                 onClick = {
                                     if (currentPage > 0) {
-                                        if (ttsState.isActive) ttsController.stop()
+                                        if (ttsState.isActive) stopTtsAndExtraction()
                                         currentPage--
                                     }
                                 },
@@ -525,7 +556,7 @@ fun PdfReaderScreen(
                                 Slider(
                                     value = currentPage.toFloat(),
                                     onValueChange = {
-                                        if (ttsState.isActive) ttsController.stop()
+                                        if (ttsState.isActive) stopTtsAndExtraction()
                                         currentPage = it.toInt().coerceIn(0, pageCount - 1)
                                     },
                                     valueRange = 0f..(pageCount - 1).toFloat(),
@@ -537,7 +568,7 @@ fun PdfReaderScreen(
                             IconButton(
                                 onClick = {
                                     if (currentPage < pageCount - 1) {
-                                        if (ttsState.isActive) ttsController.stop()
+                                        if (ttsState.isActive) stopTtsAndExtraction()
                                         currentPage++
                                     }
                                 },

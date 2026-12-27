@@ -1,11 +1,12 @@
 package com.rahul.pustak.reader
 
 import android.content.Context
-import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.support.v4.media.MediaMetadataCompat
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class TtsVoiceMode(val label: String) {
     AUTO("Auto"),
@@ -36,6 +38,7 @@ data class TtsUiState(
 
 class TtsAudioHost private constructor(context: Context) {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private val _state = MutableStateFlow(TtsUiState())
@@ -45,14 +48,16 @@ class TtsAudioHost private constructor(context: Context) {
         private set
     @Volatile var currentSubtitle: String = ""
         private set
-    @Volatile private var onFinishedAllChunks: (() -> Unit)? = null
 
+    private var activeSessionId: Long = 0L
+    private var onFinishedAllChunks: (() -> Unit)? = null
     private var tts: TextToSpeech? = null
     private var chunks: List<String> = emptyList()
     private var activeIndex: Int = 0
-    private var activeGeneration: Int = 0
+    private var activeGeneration: Long = 0L
     private var pendingSpeakOnReady: Boolean = false
     private var pausedByAudioFocus: Boolean = false
+    private var hasAudioFocus: Boolean = false
 
     private val speechAudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -60,28 +65,33 @@ class TtsAudioHost private constructor(context: Context) {
         .build()
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                pausedByAudioFocus = false
-                if (_state.value.isPlaying) pauseInternal()
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (_state.value.isPlaying) {
-                    pausedByAudioFocus = true
-                    pauseInternal()
-                }
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (pausedByAudioFocus && _state.value.isActive && !_state.value.isPlaying) {
+        runSerialized {
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS -> {
                     pausedByAudioFocus = false
-                    resumeInternal()
+                    hasAudioFocus = false
+                    audioManager.abandonAudioFocusRequest(focusRequest)
+                    if (_state.value.isPlaying) pauseInternal()
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    if (_state.value.isPlaying) {
+                        pausedByAudioFocus = true
+                        pauseInternal()
+                    }
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    hasAudioFocus = true
+                    if (pausedByAudioFocus && _state.value.isActive && !_state.value.isPlaying) {
+                        pausedByAudioFocus = false
+                        resumeInternal()
+                    }
                 }
             }
         }
     }
 
-    private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+    private val focusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(speechAudioAttributes)
         .setOnAudioFocusChangeListener(focusListener)
         .build()
@@ -89,11 +99,18 @@ class TtsAudioHost private constructor(context: Context) {
     val mediaSession: MediaSessionCompat = MediaSessionCompat(appContext, "PustakTtsSession").apply {
         setCallback(object : MediaSessionCompat.Callback() {
             override fun onPlay() {
-                if (!_state.value.isPlaying) togglePlayPause()
+                runSerialized {
+                    if (!_state.value.isPlaying && chunks.isNotEmpty()) resumeInternal()
+                }
             }
 
             override fun onPause() {
-                if (_state.value.isPlaying) togglePlayPause()
+                runSerialized {
+                    if (_state.value.isPlaying) {
+                        pausedByAudioFocus = false
+                        pauseInternal()
+                    }
+                }
             }
 
             override fun onSkipToNext() {
@@ -107,10 +124,6 @@ class TtsAudioHost private constructor(context: Context) {
             override fun onStop() {
                 stop()
             }
-
-            override fun onMediaButtonEvent(mediaButtonEvent: Intent?): Boolean {
-                return super.onMediaButtonEvent(mediaButtonEvent)
-            }
         })
     }
 
@@ -118,20 +131,30 @@ class TtsAudioHost private constructor(context: Context) {
         initEngine()
     }
 
+    private fun runSerialized(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     private fun initEngine() {
         tts = TextToSpeech(appContext) { status ->
-            val ok = status == TextToSpeech.SUCCESS
-            _state.update {
-                it.copy(
-                    isReady = ok,
-                    statusNote = if (ok) it.statusNote else "TTS engine unavailable (enable Google Speech in Settings)"
-                )
-            }
-            if (ok) {
-                tts?.setAudioAttributes(speechAudioAttributes)
-                if (pendingSpeakOnReady && chunks.isNotEmpty()) {
-                    pendingSpeakOnReady = false
-                    speakCurrentChunk()
+            runSerialized {
+                val ok = status == TextToSpeech.SUCCESS
+                _state.update {
+                    it.copy(
+                        isReady = ok,
+                        statusNote = if (ok) it.statusNote else "TTS engine unavailable (enable Google Speech in Settings)"
+                    )
+                }
+                if (ok) {
+                    tts?.setAudioAttributes(speechAudioAttributes)
+                    if (pendingSpeakOnReady && chunks.isNotEmpty() && _state.value.isPlaying) {
+                        pendingSpeakOnReady = false
+                        speakCurrentChunk()
+                    }
                 }
             }
         }.apply {
@@ -139,115 +162,157 @@ class TtsAudioHost private constructor(context: Context) {
                 override fun onStart(utteranceId: String?) {}
 
                 override fun onDone(utteranceId: String?) {
-                    val parts = utteranceId?.split(":") ?: return
-                    val gen = parts.getOrNull(0)?.toIntOrNull() ?: return
-                    val idx = parts.getOrNull(1)?.toIntOrNull() ?: return
-                    if (gen != activeGeneration) return
-
-                    val next = idx + 1
-                    if (next < chunks.size) {
-                        activeIndex = next
-                        _state.update { it.copy(currentChunkIndex = next) }
-                        updateMediaSessionState()
-                        TtsPlaybackService.sync(appContext)
-                        speakCurrentChunk()
-                    } else {
-                        _state.update {
-                            it.copy(
-                                isPlaying = false,
-                                currentChunkIndex = chunks.size,
-                                statusNote = null
-                            )
+                    runSerialized {
+                        if (!isCurrentUtterance(utteranceId)) return@runSerialized
+                        val next = activeIndex + 1
+                        if (next < chunks.size) {
+                            activeIndex = next
+                            _state.update { it.copy(currentChunkIndex = next) }
+                            updateMediaSessionState()
+                            TtsPlaybackService.sync(appContext)
+                            speakCurrentChunk()
+                        } else {
+                            _state.update {
+                                it.copy(
+                                    isPlaying = false,
+                                    currentChunkIndex = chunks.size,
+                                    statusNote = null
+                                )
+                            }
+                            updateMediaSessionState()
+                            TtsPlaybackService.sync(appContext)
+                            onFinishedAllChunks?.invoke()
                         }
-                        updateMediaSessionState()
-                        TtsPlaybackService.sync(appContext)
-                        onFinishedAllChunks?.invoke()
                     }
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    handleUtteranceError(utteranceId)
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    _state.update {
-                        it.copy(
-                            isPlaying = false,
-                            statusNote = "TTS playback error (check Hindi voice pack in Settings)"
-                        )
-                    }
-                    updateMediaSessionState()
-                    TtsPlaybackService.sync(appContext)
+                    handleUtteranceError(utteranceId)
                 }
             })
         }
     }
 
-    fun attachSessionMetadata(title: String, subtitle: String, onFinished: () -> Unit) {
-        currentTitle = title
-        currentSubtitle = subtitle
-        onFinishedAllChunks = onFinished
-        updateMediaMetadata()
+    private fun isCurrentUtterance(utteranceId: String?): Boolean {
+        val parts = utteranceId?.split(":") ?: return false
+        if (parts.size != 3) return false
+        val sid = parts[0].toLongOrNull() ?: return false
+        val gen = parts[1].toLongOrNull() ?: return false
+        val idx = parts[2].toIntOrNull() ?: return false
+        return sid == activeSessionId && gen == activeGeneration && idx == activeIndex
     }
 
-    fun startReading(text: String, statusPrefix: String? = null, subtitle: String? = null) {
-        if (!subtitle.isNullOrBlank()) {
-            currentSubtitle = subtitle
-            updateMediaMetadata()
-        }
-        val prepared = HindiTextNormalizer.splitSentencesForTts(text)
-        if (prepared.isEmpty()) {
+    private fun handleUtteranceError(utteranceId: String?) {
+        runSerialized {
+            if (!isCurrentUtterance(utteranceId)) return@runSerialized
             _state.update {
                 it.copy(
-                    isActive = true,
                     isPlaying = false,
-                    totalChunks = 0,
-                    currentChunkIndex = 0,
-                    statusNote = "No readable text found on this page"
+                    statusNote = "TTS playback error (check Hindi voice pack in Settings)"
                 )
             }
             updateMediaSessionState()
-            return
+            TtsPlaybackService.sync(appContext)
         }
+    }
 
-        if (tts == null) initEngine()
+    fun attachSession(sessionId: Long, title: String, subtitle: String, onFinished: () -> Unit) {
+        runSerialized {
+            activeSessionId = sessionId
+            currentTitle = title
+            currentSubtitle = subtitle
+            onFinishedAllChunks = onFinished
+            updateMediaMetadata()
+        }
+    }
 
-        val focusGranted = audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (!focusGranted) {
+    fun detachSession(sessionId: Long) {
+        runSerialized {
+            if (activeSessionId == sessionId) {
+                onFinishedAllChunks = null
+                stopInternal(notifyService = true)
+            }
+        }
+    }
+
+    fun startReading(sessionId: Long, text: String, statusPrefix: String? = null, subtitle: String? = null) {
+        runSerialized {
+            if (sessionId != activeSessionId) return@runSerialized
+            if (!subtitle.isNullOrBlank()) {
+                currentSubtitle = subtitle
+                updateMediaMetadata()
+            }
+            val prepared = HindiTextNormalizer.splitSentencesForTts(text)
+            if (prepared.isEmpty()) {
+                activeGeneration++
+                chunks = emptyList()
+                activeIndex = 0
+                _state.update {
+                    it.copy(
+                        isActive = true,
+                        isPlaying = false,
+                        totalChunks = 0,
+                        currentChunkIndex = 0,
+                        statusNote = "No readable text found on this page"
+                    )
+                }
+                updateMediaSessionState()
+                return@runSerialized
+            }
+
+            if (tts == null) initEngine()
+
+            if (!ensureAudioFocus()) {
+                activeGeneration++
+                chunks = prepared
+                activeIndex = 0
+                _state.update {
+                    it.copy(
+                        isActive = true,
+                        isPlaying = false,
+                        currentChunkIndex = 0,
+                        totalChunks = prepared.size,
+                        statusNote = "Paused: audio focus unavailable"
+                    )
+                }
+                updateMediaSessionState()
+                return@runSerialized
+            }
+
+            activeGeneration++
+            pausedByAudioFocus = false
+            chunks = prepared
+            activeIndex = 0
             _state.update {
                 it.copy(
                     isActive = true,
-                    isPlaying = false,
-                    statusNote = "Could not obtain audio focus"
+                    isPlaying = true,
+                    currentChunkIndex = 0,
+                    totalChunks = prepared.size,
+                    statusNote = statusPrefix
                 )
             }
-            return
+            mediaSession.isActive = true
+            updateMediaMetadata()
+            updateMediaSessionState()
+            TtsPlaybackService.sync(appContext)
+            speakCurrentChunk()
         }
-
-        activeGeneration++
-        pausedByAudioFocus = false
-        chunks = prepared
-        activeIndex = 0
-        _state.update {
-            it.copy(
-                isActive = true,
-                isPlaying = true,
-                currentChunkIndex = 0,
-                totalChunks = prepared.size,
-                statusNote = statusPrefix
-            )
-        }
-        mediaSession.isActive = true
-        updateMediaMetadata()
-        updateMediaSessionState()
-        TtsPlaybackService.sync(appContext)
-        speakCurrentChunk()
     }
 
     fun togglePlayPause() {
-        val cur = _state.value
-        if (cur.isPlaying) {
-            pausedByAudioFocus = false
-            pauseInternal()
-        } else if (chunks.isNotEmpty()) {
-            resumeInternal()
+        runSerialized {
+            if (_state.value.isPlaying) {
+                pausedByAudioFocus = false
+                pauseInternal()
+            } else if (chunks.isNotEmpty()) {
+                resumeInternal()
+            }
         }
     }
 
@@ -261,19 +326,25 @@ class TtsAudioHost private constructor(context: Context) {
     }
 
     private fun resumeInternal() {
+        if (chunks.isEmpty()) return
         if (activeIndex >= chunks.size) activeIndex = 0
-        val focusGranted = audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (!focusGranted) return
+        if (!ensureAudioFocus()) {
+            _state.update { it.copy(isPlaying = false, statusNote = "Paused: audio focus unavailable") }
+            updateMediaSessionState()
+            return
+        }
         activeGeneration++
         _state.update { it.copy(isPlaying = true) }
+        mediaSession.isActive = true
         updateMediaSessionState()
         TtsPlaybackService.sync(appContext)
         speakCurrentChunk()
     }
 
     fun skipNextChunk() {
-        if (chunks.isEmpty()) return
-        if (activeIndex + 1 < chunks.size) {
+        runSerialized {
+            if (chunks.isEmpty() || activeIndex + 1 >= chunks.size) return@runSerialized
+            if (!ensureAudioFocus()) return@runSerialized
             activeIndex++
             activeGeneration++
             _state.update { it.copy(currentChunkIndex = activeIndex, isPlaying = true) }
@@ -284,8 +355,9 @@ class TtsAudioHost private constructor(context: Context) {
     }
 
     fun skipPrevChunk() {
-        if (chunks.isEmpty()) return
-        if (activeIndex > 0) {
+        runSerialized {
+            if (chunks.isEmpty() || activeIndex <= 0) return@runSerialized
+            if (!ensureAudioFocus()) return@runSerialized
             activeIndex--
             activeGeneration++
             _state.update { it.copy(currentChunkIndex = activeIndex, isPlaying = true) }
@@ -296,45 +368,62 @@ class TtsAudioHost private constructor(context: Context) {
     }
 
     fun cycleSpeed() {
-        val speeds = listOf(0.85f, 1.0f, 1.25f, 1.5f, 1.75f)
-        val curIdx = speeds.indexOfFirst { kotlin.math.abs(it - _state.value.speechRate) < 0.05f }
-        val next = speeds[(curIdx + 1) % speeds.size]
-        _state.update { it.copy(speechRate = next) }
-        tts?.setSpeechRate(next)
-        if (_state.value.isPlaying) {
-            activeGeneration++
-            speakCurrentChunk()
+        runSerialized {
+            val speeds = listOf(0.85f, 1.0f, 1.25f, 1.5f, 1.75f)
+            val curIdx = speeds.indexOfFirst { kotlin.math.abs(it - _state.value.speechRate) < 0.05f }
+            val next = speeds[(curIdx + 1) % speeds.size]
+            _state.update { it.copy(speechRate = next) }
+            tts?.setSpeechRate(next)
+            if (_state.value.isPlaying) {
+                activeGeneration++
+                speakCurrentChunk()
+            }
+            updateMediaSessionState()
+            if (_state.value.isActive) TtsPlaybackService.sync(appContext)
         }
-        updateMediaSessionState()
-        if (_state.value.isActive) TtsPlaybackService.sync(appContext)
     }
 
     fun cycleVoiceMode() {
-        val modes = TtsVoiceMode.entries
-        val next = modes[(_state.value.voiceMode.ordinal + 1) % modes.size]
-        _state.update { it.copy(voiceMode = next) }
-        if (_state.value.isPlaying) {
-            activeGeneration++
-            speakCurrentChunk()
+        runSerialized {
+            val modes = TtsVoiceMode.entries
+            val next = modes[(_state.value.voiceMode.ordinal + 1) % modes.size]
+            _state.update { it.copy(voiceMode = next) }
+            if (_state.value.isPlaying) {
+                activeGeneration++
+                speakCurrentChunk()
+            }
         }
     }
 
-    fun setStatusNote(note: String?) {
-        _state.update { it.copy(isActive = true, statusNote = note) }
-        if (_state.value.isActive) TtsPlaybackService.sync(appContext)
+    fun setStatusNote(sessionId: Long, note: String?) {
+        runSerialized {
+            if (sessionId != activeSessionId) return@runSerialized
+            _state.update { it.copy(isActive = true, statusNote = note) }
+            if (_state.value.isActive) TtsPlaybackService.sync(appContext)
+        }
     }
 
     fun stop() {
-        stopFromService()
-        TtsPlaybackService.stop(appContext)
+        runSerialized {
+            stopInternal(notifyService = true)
+        }
     }
 
     fun stopFromService() {
+        runSerialized {
+            stopInternal(notifyService = false)
+        }
+    }
+
+    private fun stopInternal(notifyService: Boolean) {
         activeGeneration++
         pendingSpeakOnReady = false
         pausedByAudioFocus = false
         tts?.stop()
-        audioManager.abandonAudioFocusRequest(focusRequest)
+        if (hasAudioFocus) {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+            hasAudioFocus = false
+        }
         chunks = emptyList()
         activeIndex = 0
         _state.update {
@@ -348,6 +437,14 @@ class TtsAudioHost private constructor(context: Context) {
         }
         mediaSession.isActive = false
         updateMediaSessionState()
+        if (notifyService) TtsPlaybackService.stop(appContext)
+    }
+
+    private fun ensureAudioFocus(): Boolean {
+        if (hasAudioFocus) return true
+        val granted = audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        hasAudioFocus = granted
+        return granted
     }
 
     private fun speakCurrentChunk() {
@@ -379,7 +476,7 @@ class TtsAudioHost private constructor(context: Context) {
         }
 
         engine.setSpeechRate(_state.value.speechRate)
-        val utteranceId = "$activeGeneration:$activeIndex"
+        val utteranceId = "$activeSessionId:$activeGeneration:$activeIndex"
         engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, Bundle(), utteranceId)
     }
 
@@ -434,19 +531,20 @@ class TtsAudioHost private constructor(context: Context) {
 
 class TtsController(
     context: Context,
-    private val bookTitle: String = "",
+    bookTitle: String = "",
     initialSubtitle: String = "",
     onFinishedAllChunks: () -> Unit
 ) {
     private val host = TtsAudioHost.getInstance(context)
+    private val sessionId = NEXT_SESSION_ID.incrementAndGet()
     val state: StateFlow<TtsUiState> = host.state
 
     init {
-        host.attachSessionMetadata(bookTitle, initialSubtitle, onFinishedAllChunks)
+        host.attachSession(sessionId, bookTitle, initialSubtitle, onFinishedAllChunks)
     }
 
     fun startReading(text: String, statusPrefix: String? = null, subtitle: String? = null) {
-        host.startReading(text, statusPrefix, subtitle)
+        host.startReading(sessionId, text, statusPrefix, subtitle)
     }
 
     fun togglePlayPause() = host.togglePlayPause()
@@ -454,11 +552,13 @@ class TtsController(
     fun skipPrevChunk() = host.skipPrevChunk()
     fun cycleSpeed() = host.cycleSpeed()
     fun cycleVoiceMode() = host.cycleVoiceMode()
-    fun setStatusNote(note: String?) = host.setStatusNote(note)
+    fun setStatusNote(note: String?) = host.setStatusNote(sessionId, note)
     fun stop() = host.stop()
-    fun release() = host.stop()
+    fun release() = host.detachSession(sessionId)
 
     companion object {
+        private val NEXT_SESSION_ID = AtomicLong(0L)
+
         fun containsDevanagari(text: String): Boolean {
             return text.any { it in '\u0900'..'\u097F' }
         }
